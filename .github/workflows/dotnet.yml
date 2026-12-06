@@ -1,0 +1,70 @@
+name: .NET CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dotnet-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Archived .NET Core 2.1 SDK on Ubuntu 18.04, pinned to its verified image.
+      SDK_IMAGE: mcr.microsoft.com/dotnet/sdk@sha256:42ce71f656ebff68d824f29f5966199a7b8be6e75d3446a9c3e797c107ba4956
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore solution with the matching SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nuget-packages"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 -e DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+            -e DOTNET_CLI_HOME=/tmp/dotnet-home -e NUGET_PACKAGES=/packages \
+            -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/nuget-packages:/packages" \
+            -w /src "$SDK_IMAGE" dotnet restore PushValidatorDemo.sln --verbosity minimal
+
+      - name: Build and run isolated application tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 -e DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+            -e DOTNET_CLI_HOME=/tmp/dotnet-home -e NUGET_PACKAGES=/packages \
+            -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/nuget-packages:/packages" \
+            -w /src "$SDK_IMAGE" sh -eu -c '
+              dotnet build PushValidatorDemo.sln --configuration Release --no-restore
+              dotnet test tests/PushValidatorDemo.Tests/PushValidatorDemo.Tests.csproj --configuration Release --no-build --no-restore --logger "trx;LogFileName=smoke.trx" --results-directory /src/TestResults
+            '
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("TestResults/smoke.trx").getroot()
+          counts = root.find(".//{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}Counters")
+          assert counts is not None, "Missing test result counters"
+          total = int(counts.attrib["total"])
+          assert total > 0, "No tests were discovered"
+          assert int(counts.attrib["executed"]) == total, "Some tests did not run"
+          assert int(counts.attrib["passed"]) == total, "Some tests did not pass"
+          print(f"Verified {total} passing application smoke tests")
+          PY
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: application-test-results
+          path: TestResults/*.trx
+          if-no-files-found: error
